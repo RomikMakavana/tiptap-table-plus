@@ -39,9 +39,22 @@ export const TableRowGroup = Node.create({
 
           let modified = false;
 
+          // Rebuilding a table changes its size (the rowGroup wrapper is removed),
+          // so positions collected while walking the document become stale for
+          // later tables and replaceWith can insert a rebuilt table into cells of
+          // a previous table. Collect all tables first, then replace them from
+          // last to first so earlier positions remain valid.
+          const tables: Array<{ node: ProseMirrorNode; pos: number }> = [];
           doc.descendants((tableNode, pos) => {
-            if (tableNode.type.name !== "table") return false;
+            if (tableNode.type.name === "table") {
+              tables.push({ node: tableNode, pos });
+            }
+            return false; // Do not descend into table children
+          });
 
+          for (let t = tables.length - 1; t >= 0; t--) {
+            const tableNode = tables[t].node;
+            const pos = tables[t].pos;
             const rowGroups: ProseMirrorNode[] = [];
             const rows: ProseMirrorNode[] = [];
             const oldRowGroupStructure: Record<number, number> = {};
@@ -62,7 +75,7 @@ export const TableRowGroup = Node.create({
             });
 
             // Group the rows into tableRowGroup with rowspan logic
-            let rowSpanList: Record<number, number> = {};
+            const rowSpanList: Record<number, number> = {};
             for (let i = 0; i < rows.length; i++) {
               rowSpanList[i + 1] = getMaximumRowSpan(rows[i]);
             }
@@ -95,17 +108,30 @@ export const TableRowGroup = Node.create({
                 }
               }
               const tableNodeType = editor.schema.nodes.table;
-              const tableNodeNew = tableNodeType.createAndFill(
-                null,
-                rowGroups
-              ) as ProseMirrorNode;
-              tr.replaceWith(pos, pos + tableNode.nodeSize, tableNodeNew);
-
-              modified = true;
+              // createAndFill(null, ...) drops table attributes such as
+              // columnSize / borderPreset. Reuse the original attrs instead.
+              const tableNodeNew = rowGroups.length
+                ? (tableNodeType.createAndFill(
+                    tableNode.attrs,
+                    rowGroups
+                  ) as ProseMirrorNode | null)
+                : null;
+              if (tableNodeNew) {
+                // Map through previous replacements as an extra guard for
+                // nested tables and any remaining size changes.
+                const mappedPos = tr.mapping.map(pos);
+                const mappedEnd = tr.mapping.map(pos + tableNode.nodeSize);
+                if (
+                  mappedEnd <= tr.doc.content.size &&
+                  mappedPos >= 0 &&
+                  mappedPos < mappedEnd
+                ) {
+                  tr.replaceWith(mappedPos, mappedEnd, tableNodeNew);
+                  modified = true;
+                }
+              }
             }
-
-            return false; // Do not descend into table children
-          });
+          }
 
           return modified ? tr : null;
         },
